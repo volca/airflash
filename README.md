@@ -127,3 +127,67 @@ python3 tools/airflash.py --host 192.168.1.50 flash -- \
 - **不做流控**：目标 UART 无 RTS/CTS，921600 下如果目标自己输出太猛，
   RX ring（32 KB）溢出会丢日志。需要零丢失就把波特率降下来。
 - **没有加密**：TCP 明文，仅在可信局域网使用；后续可加口令或 TLS。
+
+## 6. 配合 PlatformIO（目标工程侧）
+
+PlatformIO 的 `upload_port` / `monitor_port` 都支持串口 URL，直接填 `socket://` 就能用，
+不用建 PTY（PTY 在 macOS 上设不了 460800/921600）：
+
+```ini
+[env:esp32dev]
+platform = espressif32
+board = esp32dev
+framework = arduino
+
+upload_port = socket://airflash.local:3333
+monitor_port = socket://airflash.local:3333
+upload_speed = 921600
+monitor_speed = 115200
+
+extra_scripts = post:scripts/airflash_pio.py
+
+custom_airflash_host = airflash.local
+custom_airflash_bin = airflash
+```
+
+`scripts/airflash_pio.py` 用 pre/post action 补上复位（`socket://` 传不了 DTR/RTS）：
+
+```python
+import subprocess
+
+Import("env")  # noqa: F821
+
+AIRFLASH = env.GetProjectOption("custom_airflash_bin", "airflash")
+HOST = env.GetProjectOption("custom_airflash_host", "airflash.local")
+
+
+def _run(*args):
+    cmd = [AIRFLASH, "--host", HOST] + list(args)
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    out = (result.stdout + result.stderr).strip()
+    if out:
+        print("[airflash] " + out.replace("\n", " | "))
+    return result.returncode == 0
+
+
+def before_upload(source, target, env):
+    if not _run("boot"):
+        raise RuntimeError("airflash: failed to put target into download mode")
+
+
+def after_upload(source, target, env):
+    _run("reset")
+
+
+env.AddPreAction("upload", before_upload)
+env.AddPostAction("upload", after_upload)
+```
+
+完整示例见 `examples/platformio/`。注意：
+
+- **必须带 `socket://` 前缀**。只写 IP 或 `xxx.local` 时 PlatformIO 会把它识别成
+  espota（OTA）上传地址。
+- PlatformIO 会给 esptool 传 `--before default-reset --after hard-reset`，在
+  `socket://` 上这些 DTR/RTS 动作都是空操作，真正起作用的是上面两个 hook。
+- 上传失败时 post action 不执行，目标会停在下载模式；手动
+  `airflash --host airflash.local reset` 即可。
