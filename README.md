@@ -76,7 +76,8 @@ python3 tools/airflash.py --host airflash.local info
 python3 tools/airflash.py --host airflash.local monitor
 ```
 
-需要 `idf.py monitor` 的彩色日志、panic 地址解码，就用 `link` 建一个本地串口：
+需要 `idf.py monitor` 的彩色日志、panic 地址解码，就用 `link` 建一个本地串口
+（PTY 只支持 115200，不要用 `-b 921600`）：
 
 ```bash
 python3 tools/airflash.py --host airflash.local link
@@ -88,7 +89,7 @@ idf.py -p /dev/ttys004 monitor
 
 ```bash
 socat -d -d pty,raw,echo=0,link=/tmp/espbridge tcp:192.168.1.50:3333
-esptool -p /tmp/espbridge --before no_reset --after no_reset chip_id
+esptool -p /tmp/espbridge --before no-reset --after no-reset chip_id
 ```
 
 ### 4.2 烧录
@@ -98,14 +99,20 @@ python3 tools/airflash.py --host 192.168.1.50 flash -- \
     --baud 460800 write_flash 0x0 build/app.bin
 ```
 
-脚本做三件事：控制口 `ENTER_BOOT` → 建 PTY → 跑 esptool
-（强制 `--before no_reset --after no_reset`）→ 成功后 `RESET` 让目标跑新固件。
+脚本做三件事：控制口 `ENTER_BOOT` → 用 `-p socket://IP:3333` 跑 esptool
+（强制 `--before no-reset --after no-reset`）→ 成功后 `RESET` 让目标跑新固件。
 
 关键点：
 
-- esptool 用 `-p socket://…` 或 PTY 时，**DTR/RTS 传不过去**，所以必须
-  `--before no_reset`，复位由 Bridge GPIO 完成。
+- `flash` 走 `socket://` 而不是 PTY：pyserial 的 socket 后端会忽略所有串口参数，
+  esptool 改波特率时不会去设置本地端口。PTY 在 macOS 上根本没有 460800/921600
+  这些速率，esptool 会直接报 `Failed to set baud rate`（目标却已经切过去了）。
+- **DTR/RTS 传不过去**，所以必须 `--before no-reset`，复位由 Bridge GPIO 完成。
 - 全局选项（`--baud`、`--chip`）要写在子命令 `write_flash` **前面**。
+- 选项名用连字符（`no-reset`）是 esptool 5.x 的写法；4.x 只认 `no_reset`，会看到它已弃用的警告。
+- 脚本默认调用 PATH 里的 `esptool`（`. export.sh` 之后就有）；找不到时退回
+  `python3 -m esptool`，两者都没有会直接报错且**不会动目标**。也可以用
+  `--esptool "python3 -m esptool"` 显式指定。
 - 921600 也能用：固件在 FLASH 模式下会嗅探 esptool 的 `CHANGE_BAUDRATE`
   命令并同步切换 Bridge 的 UART 波特率（`CONFIG_AIRFLASH_BAUD_FOLLOW`）。
   若高波特率偶发失败，降到 460800 / 115200 即可。

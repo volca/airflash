@@ -142,12 +142,15 @@ static void uart_to_tcp_task(void *arg)
 /* 在 TX 排空 + 30 ms 后再切 UART 波特率。                             */
 /* ------------------------------------------------------------------ */
 
+/* esptool 的命令帧: 0xC0 | dir(1) | op(1) | len(2) | checksum(4) | data(len) | 0xC0
+ * 注意 len 只算 data, 校验和的 4 个字节不算在内 —— 这是之前解析出错的地方。 */
 typedef struct {
     uint8_t  state;
     uint8_t  op;
-    uint16_t len;
+    uint16_t len;       /* header 里的 data 长度 */
+    uint16_t total;     /* len + 4 (checksum) */
     uint16_t idx;
-    uint8_t  payload[8];
+    uint8_t  payload[4];/* data 的前 4 字节, 即新波特率 */
 } slip_probe_t;
 
 static void slip_probe_reset(slip_probe_t *p)
@@ -189,35 +192,36 @@ static bool slip_probe_feed(slip_probe_t *p, uint8_t b)
     case 4:
         p->len |= (uint16_t)b << 8;
         p->idx = 0;
-        if (p->len > 64) {
+        p->total = (uint16_t)(p->len + 4);  /* 跳过 4 字节校验和 */
+        if (p->total > 68) {
             p->state = 0;
         } else {
-            p->state = (p->len == 0) ? 7 : 5;
+            p->state = 5;
         }
         break;
 
-    case 5:                                 /* 帧体 (含 SLIP 转义) */
+    case 5:                                 /* 帧体: 4 字节校验和 + data */
         if (b == 0xDB) {
             p->state = 6;
         } else if (b == 0xC0) {
-            p->state = 0;
+            p->state = 0;                   /* 帧被截断, 重新找帧头 */
         } else {
-            if (p->idx < sizeof(p->payload)) {
-                p->payload[p->idx] = b;
+            if (p->idx >= 4 && p->idx < 8) {
+                p->payload[p->idx - 4] = b;
             }
             p->idx++;
-            if (p->idx >= p->len) {
+            if (p->idx >= p->total) {
                 p->state = 7;
             }
         }
         break;
 
     case 6:                                 /* 转义字节 */
-        if (p->idx < sizeof(p->payload)) {
-            p->payload[p->idx] = (b == 0xDC) ? 0xC0 : 0xDB;
+        if (p->idx >= 4 && p->idx < 8) {
+            p->payload[p->idx - 4] = (b == 0xDC) ? 0xC0 : 0xDB;
         }
         p->idx++;
-        p->state = (p->idx >= p->len) ? 7 : 5;
+        p->state = (p->idx >= p->total) ? 7 : 5;
         break;
 
     case 7:                                 /* 等帧尾 */

@@ -15,14 +15,18 @@ flash 先通过控制口触发目标进入下载模式, 再跑 esptool。
 
 说明:
   * esptool 通过裸 TCP / PTY 拿不到 DTR/RTS, 所以这里强制加
-    --before no_reset --after no_reset, 复位完全由桥的 GPIO 完成。
-  * 不要自己再传 -p/--port, 本脚本会用自己的 PTY 路径。
+    --before no-reset --after no-reset, 复位完全由桥的 GPIO 完成。
+  * 不要自己再传 -p/--port, 本脚本会自己拼地址:
+    flash 用 socket://host:port 直连 (不走 PTY, 因为 PTY 设不了 460800/921600),
+    link 用 PTY 路径。
 """
 
 import argparse
+import importlib.util
 import os
 import pty
 import select
+import shutil
 import socket
 import subprocess
 import sys
@@ -182,7 +186,31 @@ def cmd_link(args):
         bridge.close()
 
 
+def resolve_esptool(spec):
+    """把 --esptool 解析成 argv。优先用 PATH 里的命令 (如 export.sh 装好的 esptool),
+    找不到且写的就是 'esptool' 时, 退回当前解释器的 python -m esptool。"""
+    parts = spec.split()
+    if not parts:
+        return None
+    if shutil.which(parts[0]):
+        return parts
+    if len(parts) == 1 and parts[0] == "esptool":
+        try:
+            if importlib.util.find_spec("esptool") is not None:
+                return [sys.executable, "-m", "esptool"]
+        except (ImportError, ValueError):
+            pass
+    return None
+
+
 def cmd_flash(args):
+    esptool_cmd = resolve_esptool(args.esptool)
+    if esptool_cmd is None:
+        print(f"[airflash] 找不到 esptool: {args.esptool}\n"
+              "           先执行 . ~/Work/esp-idf/export.sh, 或用 --esptool 指定",
+              file=sys.stderr)
+        return 2
+
     ctrl = CtrlClient(args.host, args.ctrl_port, args.timeout)
 
     reply = ctrl.command("ENTER_BOOT")
@@ -191,17 +219,21 @@ def cmd_flash(args):
         print("[airflash] 目标没有进入下载模式, 中止", file=sys.stderr)
         return 1
 
-    bridge = PtyTcpBridge(args.host, args.data_port)
-    print(f"[airflash] PTY: {bridge.path}")
+    # 直接用 socket:// 交给 pyserial: 它忽略所有串口参数, esptool 改波特率时
+    # 不会去设置本地端口 (PTY 根本没有 460800/921600 这些速率, 会 FatalError)。
+    # 真正的速率由桥嗅探 CHANGE_BAUDRATE 后切 UART 完成。
+    port = f"socket://{args.host}:{args.data_port}"
+    print(f"[airflash] port: {port}")
 
     extra = list(args.esptool_args)
     if extra and extra[0] == "--":
         extra = extra[1:]
 
-    cmd = args.esptool.split() + [
-        "-p", bridge.path,
-        "--before", "no_reset",
-        "--after", "no_reset",
+    cmd = esptool_cmd + [
+        "-p", port,
+        # esptool >= 5.0 用连字符; 4.x 只认 no_reset
+        "--before", "no-reset",
+        "--after", "no-reset",
     ] + extra
     print("[airflash] $ " + " ".join(cmd))
 
@@ -210,8 +242,6 @@ def cmd_flash(args):
         rc = subprocess.call(cmd)
     except FileNotFoundError:
         print(f"[airflash] 找不到 esptool: {args.esptool}", file=sys.stderr)
-    finally:
-        bridge.close()
 
     if args.reset_after:
         print(f"[airflash] {ctrl.command('RESET')}")
@@ -246,8 +276,8 @@ def main():
     sub.add_parser("link", help="建立 PTY 并保持, 用 idf.py monitor / esptool 连它")
 
     p_flash = sub.add_parser("flash", help="进入下载模式 + 跑 esptool + 复位")
-    p_flash.add_argument("--esptool", default="python3 -m esptool",
-                         help="esptool 启动命令, 默认 'python3 -m esptool'")
+    p_flash.add_argument("--esptool", default="esptool",
+                         help="esptool 启动命令, 默认用 PATH 里的 'esptool'")
     p_flash.add_argument("--keep-boot", dest="reset_after", action="store_false",
                          help="烧完不复位, 留在下载模式")
     p_flash.add_argument("esptool_args", nargs=argparse.REMAINDER,
