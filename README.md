@@ -120,3 +120,10 @@ python3 tools/airflash.py --host 192.168.1.50 flash -- \
 - **不做流控**：目标 UART 无 RTS/CTS，921600 下如果目标自己输出太猛，
   RX ring（32 KB）溢出会丢日志。需要零丢失就把波特率降下来。
 - **没有加密**：TCP 明文，仅在可信局域网使用；后续可加口令或 TLS。
+
+## 6. License
+
+MIT，见 [LICENSE](LICENSE)。
+
+依赖的 `espressif/mdns` 为 Apache-2.0，仅构建时由组件管理器下载（`managed_components/` 不入库）；
+对外分发固件二进制时需随附其许可证文本。
