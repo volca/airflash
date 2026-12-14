@@ -182,7 +182,7 @@ def cmd_simple(args):
 
 def main():
     parser = argparse.ArgumentParser(description="AirFlash 主机端助手")
-    parser.add_argument("--host", required=True, help="桥的 IP (串口日志里有)")
+    parser.add_argument("--host", required=True, help="桥的 IP 或 airflash.local")
     parser.add_argument("--data-port", type=int, default=DEFAULT_DATA_PORT)
     parser.add_argument("--ctrl-port", type=int, default=DEFAULT_CTRL_PORT)
     parser.add_argument("--timeout", type=float, default=15.0)

@@ -44,6 +44,18 @@ menu "AirFlash Configuration"
         int "UART driver TX ring buffer size (bytes)"
         default 16384
 
+    config AIRFLASH_MDNS
+        bool "Advertise <hostname>.local via mDNS"
+        default y
+        help
+            启用后桥会广播 airflash.local, 电脑端可以直接用主机名而不用记 IP。
+            依赖 AP 转发组播; 公司网络禁止组播时请改用 IP。
+
+    config AIRFLASH_MDNS_HOSTNAME
+        string "mDNS hostname (without .local)"
+        default "airflash"
+        depends on AIRFLASH_MDNS
+
     config AIRFLASH_BAUD_FOLLOW
         bool "Follow esptool CHANGE_BAUDRATE frames"
         default y

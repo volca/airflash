@@ -40,6 +40,10 @@
 #include "esp_wifi.h"
 #include "nvs_flash.h"
 
+#if CONFIG_AIRFLASH_MDNS
+#include "mdns.h"
+#endif
+
 #include "lwip/inet.h"
 #include "lwip/sockets.h"
 
@@ -587,6 +591,34 @@ static void ctrl_server_task(void *arg)
 /* Wi-Fi                                                               */
 /* ------------------------------------------------------------------ */
 
+#if CONFIG_AIRFLASH_MDNS
+/* 拿到 IP 之后广播 <hostname>.local; 只在第一次成功时初始化 */
+static void mdns_start_once(void)
+{
+    static bool started = false;
+
+    if (started) {
+        return;
+    }
+
+    esp_err_t err = mdns_init();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "mdns_init failed: %s", esp_err_to_name(err));
+        return;
+    }
+
+    err = mdns_hostname_set(CONFIG_AIRFLASH_MDNS_HOSTNAME);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "mdns_hostname_set failed: %s", esp_err_to_name(err));
+    }
+    mdns_instance_name_set("AirFlash Bridge");
+    mdns_service_add(NULL, "_airflash", "_tcp", DATA_PORT, NULL, 0);
+
+    started = true;
+    ESP_LOGI(TAG, "mdns: %s.local -> %s", CONFIG_AIRFLASH_MDNS_HOSTNAME, s_ip);
+}
+#endif
+
 static void wifi_event_handler(void *arg, esp_event_base_t base,
                                int32_t event_id, void *event_data)
 {
@@ -690,6 +722,12 @@ void app_main(void)
 
     xEventGroupWaitBits(s_wifi_events, WIFI_CONNECTED_BIT,
                         pdFALSE, pdTRUE, portMAX_DELAY);
+
+    /* mDNS 放在 app_main 里初始化, 避免占用系统事件任务的栈 */
+#if CONFIG_AIRFLASH_MDNS
+    mdns_start_once();
+#endif
+
     ESP_LOGI(TAG, "ready: data=%s:%u ctrl=%s:%u",
              s_ip, (unsigned)DATA_PORT, s_ip, (unsigned)CTRL_PORT);
 }
