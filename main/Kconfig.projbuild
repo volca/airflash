@@ -1,0 +1,55 @@
+menu "AirFlash Configuration"
+
+    config AIRFLASH_WIFI_SSID
+        string "Wi-Fi SSID"
+        default "your-ssid"
+
+    config AIRFLASH_WIFI_PASSWORD
+        string "Wi-Fi password"
+        default "your-password"
+
+    config AIRFLASH_TCP_PORT
+        int "TCP data port (transparent UART)"
+        default 3333
+
+    config AIRFLASH_CTRL_PORT
+        int "TCP control port (line commands)"
+        default 3334
+
+    config AIRFLASH_UART_BAUD
+        int "UART baud rate to the target"
+        default 115200
+
+    config AIRFLASH_UART_TX_GPIO
+        int "Bridge TX GPIO (goes to target RX)"
+        default 41
+
+    config AIRFLASH_UART_RX_GPIO
+        int "Bridge RX GPIO (comes from target TX)"
+        default 40
+
+    config AIRFLASH_TARGET_EN_GPIO
+        int "GPIO wired to target EN / reset"
+        default 8
+
+    config AIRFLASH_TARGET_BOOT_GPIO
+        int "GPIO wired to target IO0 / boot"
+        default 9
+
+    config AIRFLASH_UART_RX_BUFFER
+        int "UART driver RX ring buffer size (bytes)"
+        default 32768
+
+    config AIRFLASH_UART_TX_BUFFER
+        int "UART driver TX ring buffer size (bytes)"
+        default 16384
+
+    config AIRFLASH_BAUD_FOLLOW
+        bool "Follow esptool CHANGE_BAUDRATE frames"
+        default y
+        help
+            esptool 在 --baud 大于 115200 时会向目标发送 CHANGE_BAUDRATE。
+            开启后, 固件在 FLASH 模式下嗅探该命令, 并把桥的 UART 同步切到新波特率。
+            如果高波特率烧录不稳定, 可关闭此项并让 esptool 保持 115200。
+
+endmenu

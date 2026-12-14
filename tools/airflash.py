@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+"""
+AirFlash 主机端助手 (macOS / Linux)
+
+把桥的 TCP 数据口伪装成本地串口 (PTY), 这样 esptool / idf.py / 串口监视器
+都可以直接使用; 烧录前再通过控制口触发目标进入下载模式。
+
+用法:
+    python3 tools/airflash.py --host 192.168.1.50 monitor
+    python3 tools/airflash.py --host 192.168.1.50 flash -- write_flash 0x0 build/app.bin
+    python3 tools/airflash.py --host 192.168.1.50 reset
+    python3 tools/airflash.py --host 192.168.1.50 info
+
+说明:
+  * esptool 通过裸 TCP / PTY 拿不到 DTR/RTS, 所以这里强制加
+    --before no_reset --after no_reset, 复位完全由桥的 GPIO 完成。
+  * 不要自己再传 -p/--port, 本脚本会用自己的 PTY 路径。
+"""
+
+import argparse
+import os
+import pty
+import select
+import socket
+import subprocess
+import sys
+import threading
+import time
+import tty
+
+DEFAULT_DATA_PORT = 3333
+DEFAULT_CTRL_PORT = 3334
+
+
+class CtrlClient:
+    """控制口客户端: 一条命令一个短连接。"""
+
+    def __init__(self, host, port, timeout=15.0):
+        self.host = host
+        self.port = port
+        self.timeout = timeout
+
+    def command(self, line):
+        with socket.create_connection((self.host, self.port), timeout=self.timeout) as sock:
+            sock.settimeout(self.timeout)
+            sock.sendall(line.encode("ascii") + b"\n")
+            buf = b""
+            while b"\n" not in buf:
+                chunk = sock.recv(256)
+                if not chunk:
+                    break
+                buf += chunk
+        return buf.decode("ascii", "replace").strip()
+
+
+class PtyTcpBridge:
+    """PTY <-> TCP 双向转发。数据口是纯二进制, 这里不解析任何内容。"""
+
+    def __init__(self, host, port):
+        self.sock = socket.create_connection((host, port), timeout=10)
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.master, self.slave = pty.openpty()
+        tty.setraw(self.master)
+        tty.setraw(self.slave)
+        self.path = os.ttyname(self.slave)
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._pump, daemon=True)
+        self._thread.start()
+
+    def _pump(self):
+        while not self._stop.is_set():
+            try:
+                readable, _, _ = select.select([self.master, self.sock], [], [], 0.2)
+            except (OSError, ValueError):
+                break
+
+            for fd in readable:
+                if fd is self.master:
+                    try:
+                        data = os.read(self.master, 4096)
+                    except OSError:
+                        # 没有进程打开 PTY 从端时会这样, 等一会儿再说
+                        time.sleep(0.05)
+                        continue
+                    if data:
+                        try:
+                            self.sock.sendall(data)
+                        except OSError:
+                            self._stop.set()
+                            return
+                else:
+                    try:
+                        data = self.sock.recv(4096)
+                    except OSError:
+                        data = b""
+                    if not data:
+                        self._stop.set()
+                        return
+                    try:
+                        os.write(self.master, data)
+                    except OSError:
+                        pass
+
+    def close(self):
+        self._stop.set()
+        self._thread.join(timeout=1.0)
+        for fd in (self.master, self.slave):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def cmd_monitor(args):
+    bridge = PtyTcpBridge(args.host, args.data_port)
+    print(f"[airflash] PTY: {bridge.path}")
+    print(f"[airflash] 例如: idf.py -p {bridge.path} monitor")
+    print("[airflash] Ctrl-C 退出")
+    try:
+        while True:
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        bridge.close()
+
+
+def cmd_flash(args):
+    ctrl = CtrlClient(args.host, args.ctrl_port, args.timeout)
+
+    reply = ctrl.command("ENTER_BOOT")
+    print(f"[airflash] {reply}")
+    if not reply.startswith("OK"):
+        print("[airflash] 目标没有进入下载模式, 中止", file=sys.stderr)
+        return 1
+
+    bridge = PtyTcpBridge(args.host, args.data_port)
+    print(f"[airflash] PTY: {bridge.path}")
+
+    extra = list(args.esptool_args)
+    if extra and extra[0] == "--":
+        extra = extra[1:]
+
+    cmd = args.esptool.split() + [
+        "-p", bridge.path,
+        "--before", "no_reset",
+        "--after", "no_reset",
+    ] + extra
+    print("[airflash] $ " + " ".join(cmd))
+
+    rc = 1
+    try:
+        rc = subprocess.call(cmd)
+    except FileNotFoundError:
+        print(f"[airflash] 找不到 esptool: {args.esptool}", file=sys.stderr)
+    finally:
+        bridge.close()
+
+    if args.reset_after:
+        print(f"[airflash] {ctrl.command('RESET')}")
+
+    return rc
+
+
+CTRL_COMMANDS = {
+    "ping": "PING",
+    "reset": "RESET",
+    "boot": "ENTER_BOOT",
+    "info": "INFO",
+}
+
+
+def cmd_simple(args):
+    ctrl = CtrlClient(args.host, args.ctrl_port, args.timeout)
+    print(ctrl.command(CTRL_COMMANDS[args.action]))
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description="AirFlash 主机端助手")
+    parser.add_argument("--host", required=True, help="桥的 IP (串口日志里有)")
+    parser.add_argument("--data-port", type=int, default=DEFAULT_DATA_PORT)
+    parser.add_argument("--ctrl-port", type=int, default=DEFAULT_CTRL_PORT)
+    parser.add_argument("--timeout", type=float, default=15.0)
+
+    sub = parser.add_subparsers(dest="action", required=True)
+
+    sub.add_parser("monitor", help="建立 PTY 并保持, 用别的工具连它看日志")
+
+    p_flash = sub.add_parser("flash", help="进入下载模式 + 跑 esptool + 复位")
+    p_flash.add_argument("--esptool", default="python3 -m esptool",
+                         help="esptool 启动命令, 默认 'python3 -m esptool'")
+    p_flash.add_argument("--keep-boot", dest="reset_after", action="store_false",
+                         help="烧完不复位, 留在下载模式")
+    p_flash.add_argument("esptool_args", nargs=argparse.REMAINDER,
+                         help="传给 esptool 的参数, 例如 -- write_flash 0x0 app.bin")
+
+    for name in ("reset", "boot", "info", "ping"):
+        sub.add_parser(name, help=f"发送 {name.upper()} 控制命令")
+
+    args = parser.parse_args()
+
+    if args.action == "monitor":
+        return cmd_monitor(args)
+    if args.action == "flash":
+        if not args.esptool_args:
+            print("缺少 esptool 参数, 例如: flash -- write_flash 0x0 app.bin", file=sys.stderr)
+            return 2
+        return cmd_flash(args)
+
+    return cmd_simple(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
