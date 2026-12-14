@@ -1,20 +1,20 @@
-# AirFlash — ESP32-S3 无线串口桥 / 无线烧录器
+# AirFlash — ESP32-S3 无线串口 Bridge / 无线烧录器
 
 Laptop (Wi-Fi/TCP) ↔ ESP32-S3-USB-Bridge ↔ 目标 ESP32 (UART + EN/IO0)
 
 - 数据口 `3333`：纯二进制双向透传（TCP ↔ UART1），不解析任何内容
-- 控制口 `3334`：行文本命令，控制目标 EN/IO0 与桥的 UART 波特率
-- 日志/烧录同一根线：不烧录时就是串口监视器，烧录时由桥自动做复位时序
+- 控制口 `3334`：行文本命令，控制目标 EN/IO0 与 Bridge 的 UART 波特率
+- 日志/烧录同一根线：不烧录时就是串口监视器，烧录时由 Bridge 自动做复位时序
 
 ## 1. 硬件接线（官方 12-pin 扩展口）
 
-| 扩展口 Pin | 桥 GPIO | 接到目标 | 说明 |
+| 扩展口 Pin | Bridge GPIO | 接到目标 | 说明 |
 |---|---|---|---|
 | 1 | GND | GND | **必须共地** |
 | 8 | IO8 | EN / RST | 低 = 复位（板上 Reset 键同一条线）|
 | 9 | IO9 | IO0 / BOOT | 低 = 下载模式（板上 Boot 键同一条线）|
-| 12 | IO40 | 目标 TX | 桥的 RX |
-| 13 | IO41 | 目标 RX | 桥的 TX |
+| 12 | IO40 | 目标 TX | Bridge 的 RX |
+| 13 | IO41 | 目标 RX | Bridge 的 TX |
 | 2 | 3V3 | — | 目标已独立供电时**不要**接，避免两路电源对推 |
 
 注意：
@@ -26,7 +26,7 @@ Laptop (Wi-Fi/TCP) ↔ ESP32-S3-USB-Bridge ↔ 目标 ESP32 (UART + EN/IO0)
 - 烧录过程中不要按板上的 Reset / Boot 键。
 - IO40/IO41 不要和目标板上其他外设复用。
 
-## 2. 编译与烧录桥板
+## 2. 编译与烧录 Bridge 板
 
 ```bash
 . ~/Work/esp-idf/export.sh
@@ -37,7 +37,7 @@ idf.py build
 idf.py -p /dev/tty.usbmodemXXXX flash monitor
 ```
 
-桥板通过 USB 直连模组，默认控制台走 USB-Serial-JTAG（`sdkconfig.defaults` 已设置）。
+Bridge 板通过 USB 直连模组，默认控制台走 USB-Serial-JTAG（`sdkconfig.defaults` 已设置）。
 启动后日志里会打印：
 
 ```
@@ -52,7 +52,7 @@ I (xxxx) airflash: ready: data=192.168.1.50:3333 ctrl=192.168.1.50:3334
 | `PING` | 探活 | `OK PONG` |
 | `ENTER_BOOT` / `FLASH` / `FLASH_MODE_ON` | 目标进下载模式（EN/IO0 时序）| `OK BOOT` |
 | `RESET` / `FLASH_MODE_OFF` | 硬复位目标，运行 APP | `OK RESET` |
-| `BAUD <n>` | 改桥的 UART 波特率 | `OK BAUD <n>` |
+| `BAUD <n>` | 改 Bridge 的 UART 波特率 | `OK BAUD <n>` |
 | `INFO` | 状态 | `OK INFO ip=… baud=… flash=… client=…` |
 
 为什么控制不放数据口：烧录时数据流是 esptool 的二进制 SLIP 协议，在数据流里
@@ -60,7 +60,7 @@ I (xxxx) airflash: ready: data=192.168.1.50:3333 ctrl=192.168.1.50:3334
 
 ## 4. 电脑端（macOS / Linux）
 
-桥会把自己的主机名广播成 `airflash.local`（`menuconfig` → AirFlash Configuration 里可关、
+Bridge 会把自己的主机名广播成 `airflash.local`（`menuconfig` → AirFlash Configuration 里可关、
 可改名）。macOS 开箱即用；Linux 需要 `avahi-daemon` + `libnss-mdns`；如果 AP 禁止组播
 （公司/guest 网络常见），就退回用 IP。
 
@@ -104,10 +104,10 @@ python3 tools/airflash.py --host 192.168.1.50 flash -- \
 关键点：
 
 - esptool 用 `-p socket://…` 或 PTY 时，**DTR/RTS 传不过去**，所以必须
-  `--before no_reset`，复位由桥 GPIO 完成。
+  `--before no_reset`，复位由 Bridge GPIO 完成。
 - 全局选项（`--baud`、`--chip`）要写在子命令 `write_flash` **前面**。
 - 921600 也能用：固件在 FLASH 模式下会嗅探 esptool 的 `CHANGE_BAUDRATE`
-  命令并同步切换桥的 UART 波特率（`CONFIG_AIRFLASH_BAUD_FOLLOW`）。
+  命令并同步切换 Bridge 的 UART 波特率（`CONFIG_AIRFLASH_BAUD_FOLLOW`）。
   若高波特率偶发失败，降到 460800 / 115200 即可。
 - 目标若是 ESP32（不是 S3）且复位后反复重启，检查 GPIO12/MTDI 在复位瞬间
   的电平（它决定 flash 电压），一般开发板已有下拉。
@@ -120,10 +120,3 @@ python3 tools/airflash.py --host 192.168.1.50 flash -- \
 - **不做流控**：目标 UART 无 RTS/CTS，921600 下如果目标自己输出太猛，
   RX ring（32 KB）溢出会丢日志。需要零丢失就把波特率降下来。
 - **没有加密**：TCP 明文，仅在可信局域网使用；后续可加口令或 TLS。
-
-## 6. License
-
-MIT，见 [LICENSE](LICENSE)。
-
-依赖的 `espressif/mdns` 为 Apache-2.0，仅构建时由组件管理器下载（`managed_components/` 不入库）；
-对外分发固件二进制时需随附其许可证文本。
