@@ -2,12 +2,14 @@
 """
 AirFlash 主机端助手 (macOS / Linux)
 
-把桥的 TCP 数据口伪装成本地串口 (PTY), 这样 esptool / idf.py / 串口监视器
-都可以直接使用; 烧录前再通过控制口触发目标进入下载模式。
+monitor 把桥的 TCP 数据口直接接到终端 (stdout/stdin);
+link 把它伪装成本地串口 (PTY) 交给 idf.py monitor / esptool;
+flash 先通过控制口触发目标进入下载模式, 再跑 esptool。
 
 用法:
-    python3 tools/airflash.py --host 192.168.1.50 monitor
-    python3 tools/airflash.py --host 192.168.1.50 flash -- write_flash 0x0 build/app.bin
+    python3 tools/airflash.py --host airflash.local monitor     # 终端里直接收发
+    python3 tools/airflash.py --host airflash.local link        # 建 PTY 给 idf.py monitor 用
+    python3 tools/airflash.py --host airflash.local flash -- write_flash 0x0 build/app.bin
     python3 tools/airflash.py --host 192.168.1.50 reset
     python3 tools/airflash.py --host 192.168.1.50 info
 
@@ -24,6 +26,7 @@ import select
 import socket
 import subprocess
 import sys
+import termios
 import threading
 import time
 import tty
@@ -116,8 +119,58 @@ class PtyTcpBridge:
 
 
 def cmd_monitor(args):
+    """把 TCP 数据直接写到终端, 同时把键盘输入发给目标。"""
+    sock = socket.create_connection((args.host, args.data_port), timeout=10)
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+    stdin_fd = sys.stdin.fileno()
+    saved = None
+    if sys.stdin.isatty():
+        # cbreak 而不是 raw: 字符立刻送到目标, 但 Ctrl-C 仍然有效
+        saved = termios.tcgetattr(stdin_fd)
+        tty.setcbreak(stdin_fd)
+
+    print(f"[airflash] connected to {args.host}:{args.data_port}, Ctrl-C to quit",
+          file=sys.stderr)
+
+    stdin_open = True
+    try:
+        while True:
+            watch = [sock] + ([stdin_fd] if stdin_open else [])
+            readable, _, _ = select.select(watch, [], [], 0.2)
+
+            if stdin_fd in readable:
+                data = os.read(stdin_fd, 1024)
+                if not data:
+                    stdin_open = False
+                else:
+                    try:
+                        sock.sendall(data)
+                    except OSError:
+                        break
+
+            if sock in readable:
+                try:
+                    data = sock.recv(4096)
+                except OSError:
+                    break
+                if not data:
+                    print("\n[airflash] bridge closed the connection", file=sys.stderr)
+                    break
+                os.write(sys.stdout.fileno(), data)
+
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if saved is not None:
+            termios.tcsetattr(stdin_fd, termios.TCSADRAIN, saved)
+        sock.close()
+
+
+def cmd_link(args):
+    """建一对 PTY, 把从端路径交给 idf.py monitor / esptool。"""
     bridge = PtyTcpBridge(args.host, args.data_port)
-    print(f"[airflash] PTY: {bridge.path}")
+    print(f"[airflash] PTY: {bridge.path}", flush=True)
     print(f"[airflash] 例如: idf.py -p {bridge.path} monitor")
     print("[airflash] Ctrl-C 退出")
     try:
@@ -189,7 +242,8 @@ def main():
 
     sub = parser.add_subparsers(dest="action", required=True)
 
-    sub.add_parser("monitor", help="建立 PTY 并保持, 用别的工具连它看日志")
+    sub.add_parser("monitor", help="在终端里直接收发目标串口")
+    sub.add_parser("link", help="建立 PTY 并保持, 用 idf.py monitor / esptool 连它")
 
     p_flash = sub.add_parser("flash", help="进入下载模式 + 跑 esptool + 复位")
     p_flash.add_argument("--esptool", default="python3 -m esptool",
@@ -206,6 +260,8 @@ def main():
 
     if args.action == "monitor":
         return cmd_monitor(args)
+    if args.action == "link":
+        return cmd_link(args)
     if args.action == "flash":
         if not args.esptool_args:
             print("缺少 esptool 参数, 例如: flash -- write_flash 0x0 app.bin", file=sys.stderr)

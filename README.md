@@ -70,8 +70,16 @@ python3 tools/airflash.py --host airflash.local info
 
 ### 4.1 看日志
 
+直接在终端里收发（数据走 stdout，键盘输入会发给目标）：
+
 ```bash
-python3 tools/airflash.py --host 192.168.1.50 monitor
+python3 tools/airflash.py --host airflash.local monitor
+```
+
+需要 `idf.py monitor` 的彩色日志、panic 地址解码，就用 `link` 建一个本地串口：
+
+```bash
+python3 tools/airflash.py --host airflash.local link
 # 输出 PTY: /dev/ttys004
 idf.py -p /dev/ttys004 monitor
 ```
