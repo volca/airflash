@@ -2,9 +2,9 @@
 
 Laptop (Wi-Fi/TCP) ↔ ESP32-S3-USB-Bridge ↔ 目标 ESP32 (UART + EN/IO0)
 
-- 数据口 `3333`：纯二进制双向透传（TCP ↔ UART1），不解析任何内容
-- 控制口 `3334`：行文本命令，控制目标 EN/IO0 与 Bridge 的 UART 波特率
-- 日志/烧录同一根线：不烧录时就是串口监视器，烧录时由 Bridge 自动做复位时序
+- `3335`：**RFC2217**（推荐），esptool / monitor / PlatformIO 直接连，自带复位与改波特率
+- `3333`：纯二进制双向透传（TCP ↔ UART1），不解析任何内容
+- `3334`：行文本控制命令，控制目标 EN/IO0 与 Bridge 的 UART 波特率
 
 ## 1. 硬件接线（官方 12-pin 扩展口）
 
@@ -60,84 +60,59 @@ I (xxxx) airflash: ready: data=192.168.1.50:3333 ctrl=192.168.1.50:3334 rfc2217=
 
 ## 4. 电脑端（macOS / Linux）
 
-Bridge 会把自己的主机名广播成 `airflash.local`（`menuconfig` → AirFlash Configuration 里可关、
-可改名）。macOS 开箱即用；Linux 需要 `avahi-daemon` + `libnss-mdns`；如果 AP 禁止组播
-（公司/guest 网络常见），就退回用 IP。
+Bridge 会把主机名广播成 `airflash.local`（`menuconfig` 里可关、可改名）。macOS 开箱即用；
+Linux 需要 `avahi-daemon` + `libnss-mdns`；AP 禁组播时把下面的 `airflash.local` 换成 IP 即可。
+
+### 4.1 看日志（RFC2217）
 
 ```bash
-python3 tools/airflash.py --host airflash.local info
+# 终端里直接收发
+python3 -m serial.tools.miniterm rfc2217://airflash.local:3335 115200
+
+# 或用 IDF 的 monitor（彩色日志、panic 地址解码）
+idf.py -p rfc2217://airflash.local:3335 monitor
 ```
 
-### 4.1 看日志
-
-直接在终端里收发（数据走 stdout，键盘输入会发给目标）：
-
-```bash
-python3 tools/airflash.py --host airflash.local monitor
-```
-
-需要 `idf.py monitor` 的彩色日志、panic 地址解码，就用 `link` 建一个本地串口
-（PTY 只支持 115200，不要用 `-b 921600`）：
-
-```bash
-python3 tools/airflash.py --host airflash.local link
-# 输出 PTY: /dev/ttys004
-idf.py -p /dev/ttys004 monitor
-```
-
-或者用 socat（纯透传，不触发烧录）：
-
-```bash
-socat -d -d pty,raw,echo=0,link=/tmp/espbridge tcp:192.168.1.50:3333
-esptool -p /tmp/espbridge --before no-reset --after no-reset chip_id
-```
-
-### 4.2 烧录（socket:// + 控制口）
-
-```bash
-python3 tools/airflash.py --host 192.168.1.50 flash -- \
-    --baud 460800 write_flash 0x0 build/app.bin
-```
-
-脚本做三件事：控制口 `ENTER_BOOT` → 用 `-p socket://IP:3333` 跑 esptool
-（强制 `--before no-reset --after no-reset`）→ 成功后 `RESET` 让目标跑新固件。
-
-关键点：
-
-- `flash` 走 `socket://` 而不是 PTY：pyserial 的 socket 后端会忽略所有串口参数，
-  esptool 改波特率时不会去设置本地端口。PTY 在 macOS 上根本没有 460800/921600
-  这些速率，esptool 会直接报 `Failed to set baud rate`（目标却已经切过去了）。
-- **DTR/RTS 传不过去**，所以必须 `--before no-reset`，复位由 Bridge GPIO 完成。
-- 全局选项（`--baud`、`--chip`）要写在子命令 `write_flash` **前面**。
-- 选项名用连字符（`no-reset`）是 esptool 5.x 的写法；4.x 只认 `no_reset`，会看到它已弃用的警告。
-- 脚本默认调用 PATH 里的 `esptool`（`. export.sh` 之后就有）；找不到时退回
-  `python3 -m esptool`，两者都没有会直接报错且**不会动目标**。也可以用
-  `--esptool "python3 -m esptool"` 显式指定。
-- 921600 也能用：固件在 FLASH 模式下会嗅探 esptool 的 `CHANGE_BAUDRATE`
-  命令并同步切换 Bridge 的 UART 波特率（`CONFIG_AIRFLASH_BAUD_FOLLOW`）。
-  若高波特率偶发失败，降到 460800 / 115200 即可。
-- 目标若是 ESP32（不是 S3）且复位后反复重启，检查 GPIO12/MTDI 在复位瞬间
-  的电平（它决定 flash 电压），一般开发板已有下拉。
-
-### 4.3 RFC2217（esptool 原生 reset）
-
-Bridge 在 `3335` 端口提供 RFC2217 服务：Telnet 的 DTR/RTS（`SET_CONTROL`）直接映射到
-目标 EN/IO0，`SET_BAUDRATE` 直接切 UART 波特率。所以 esptool 的默认复位参数可以原样用，
-不需要包装脚本，也不用 `--before no-reset`：
+### 4.2 烧录（RFC2217）
 
 ```bash
 esptool -p rfc2217://airflash.local:3335 chip_id
 esptool -p rfc2217://airflash.local:3335 --baud 921600 write_flash 0x0 build/app.bin
 ```
 
-PlatformIO 的配置见第 6 节。`airflash monitor` 仍然走 3333 的裸数据口，不受影响。
+3335 端口实现了 RFC2217：
+
+- Telnet `SET_CONTROL` 的 DTR/RTS 映射到目标 EN/IO0，esptool 默认的
+  `--before default-reset` / `--after hard-reset` 直接可用，不需要 `no-reset`；
+- `SET_BAUDRATE` 直接切换 Bridge 的 UART 波特率，921600 也可以用；
+- 只支持 8N1；会话断开时释放 EN/IO0，并把波特率恢复为 115200。
 
 注意：
 
-- pyserial 的 RFC2217 客户端每发一条 `SET_CONTROL` 都要等应答（轮询间隔 50 ms），
-  所以复位时序比本地串口慢几十毫秒，正常现象。
-- 只支持 8N1；其他数据位/校验/停止位请求会被拒绝。
-- RFC2217 会话结束（断开）时会释放 EN/IO0 并把波特率恢复成 115200。
+- `rfc2217://` 前缀和端口号都要写全（pyserial 靠 scheme 选协议，且要求 `host:port`）；
+- 全局选项（`--baud`、`--chip`）要写在子命令 `write_flash` **前面**；
+- pyserial 每发一条 `SET_CONTROL` 要等应答（轮询 50 ms），复位时序比本地串口慢几十毫秒，属正常现象。
+
+### 4.3 备用：socket:// 裸透传（3333）
+
+3333 是纯字节流，没有 DTR/RTS。用这条路径时 esptool 必须加 `--before no-reset --after no-reset`，
+并先通过控制口把目标按进下载模式；`tools/airflash.py flash` 会自动完成这三步：
+
+```bash
+airflash --host airflash.local flash -- --baud 460800 write_flash 0x0 build/app.bin
+```
+
+### 4.4 可选小工具 airflash.py
+
+`tools/airflash.py` 只是便利脚本（纯标准库），RFC2217 能用之后基本只用于诊断和兜底：
+
+```bash
+airflash --host airflash.local monitor   # 零依赖看日志（直连 3333）
+airflash --host airflash.local info      # 查看 Bridge 状态
+airflash --host airflash.local link      # 建 PTY，给只认 /dev/... 的工具用
+```
+
+（软链一下就能直接用：`ln -sf "$PWD/tools/airflash.py" ~/.local/bin/airflash`。）
 
 ## 5. 设计取舍 / 已知限制
 
@@ -173,5 +148,5 @@ monitor_speed = 115200
   必须已经在下载模式。
 - PlatformIO 传给 esptool 的 `--before default-reset --after hard-reset` 在 RFC2217
   下会变成 `SET_CONTROL` 写 DTR/RTS，Bridge 映射到目标 EN/IO0，自动复位并进下载模式。
-- 上传 / monitor 期间不要同时用 `airflash monitor` 或 `link` 连 3333：它们共用同一个
-  数据通道，新连接会把旧的踢掉。
+- 上传 / monitor 期间不要同时用别的客户端连 3333 或 3335：它们共用同一个数据通道，
+  新连接会把旧的踢掉。
