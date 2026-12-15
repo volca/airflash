@@ -42,7 +42,7 @@ Bridge 板通过 USB 直连模组，默认控制台走 USB-Serial-JTAG（`sdkcon
 
 ```
 I (xxxx) airflash: got ip 192.168.1.50
-I (xxxx) airflash: ready: data=192.168.1.50:3333 ctrl=192.168.1.50:3334
+I (xxxx) airflash: ready: data=192.168.1.50:3333 ctrl=192.168.1.50:3334 rfc2217=192.168.1.50:3335
 ```
 
 ## 3. 控制协议（端口 3334，一行一条，`\n` 结尾）
@@ -92,7 +92,7 @@ socat -d -d pty,raw,echo=0,link=/tmp/espbridge tcp:192.168.1.50:3333
 esptool -p /tmp/espbridge --before no-reset --after no-reset chip_id
 ```
 
-### 4.2 烧录
+### 4.2 烧录（socket:// + 控制口）
 
 ```bash
 python3 tools/airflash.py --host 192.168.1.50 flash -- \
@@ -119,6 +119,26 @@ python3 tools/airflash.py --host 192.168.1.50 flash -- \
 - 目标若是 ESP32（不是 S3）且复位后反复重启，检查 GPIO12/MTDI 在复位瞬间
   的电平（它决定 flash 电压），一般开发板已有下拉。
 
+### 4.3 RFC2217（esptool 原生 reset）
+
+Bridge 在 `3335` 端口提供 RFC2217 服务：Telnet 的 DTR/RTS（`SET_CONTROL`）直接映射到
+目标 EN/IO0，`SET_BAUDRATE` 直接切 UART 波特率。所以 esptool 的默认复位参数可以原样用，
+不需要包装脚本，也不用 `--before no-reset`：
+
+```bash
+esptool -p rfc2217://airflash.local:3335 chip_id
+esptool -p rfc2217://airflash.local:3335 --baud 921600 write_flash 0x0 build/app.bin
+```
+
+PlatformIO 的配置见第 6 节。`airflash monitor` 仍然走 3333 的裸数据口，不受影响。
+
+注意：
+
+- pyserial 的 RFC2217 客户端每发一条 `SET_CONTROL` 都要等应答（轮询间隔 50 ms），
+  所以复位时序比本地串口慢几十毫秒，正常现象。
+- 只支持 8N1；其他数据位/校验/停止位请求会被拒绝。
+- RFC2217 会话结束（断开）时会释放 EN/IO0 并把波特率恢复成 115200。
+
 ## 5. 设计取舍 / 已知限制
 
 - **单客户端**：数据口同时只服务一个连接，新连接会踢掉旧连接。
@@ -130,8 +150,9 @@ python3 tools/airflash.py --host 192.168.1.50 flash -- \
 
 ## 6. 配合 PlatformIO（目标工程侧）
 
-PlatformIO 的 `upload_port` / `monitor_port` 都支持串口 URL，直接填 `socket://` 就能用，
-不用建 PTY（PTY 在 macOS 上设不了 460800/921600）：
+Bridge 的 3335 端口是 RFC2217，PlatformIO 的 `upload_port` / `monitor_port` 直接填
+`rfc2217://` 地址即可：esptool 的默认复位（`default-reset` / `hard-reset`）和改波特率
+都会经 Telnet 协商传到 Bridge，不需要 `extra_scripts` 或包装脚本。
 
 ```ini
 [env:esp32dev]
@@ -139,55 +160,18 @@ platform = espressif32
 board = esp32dev
 framework = arduino
 
-upload_port = socket://airflash.local:3333
-monitor_port = socket://airflash.local:3333
+upload_port = rfc2217://airflash.local:3335
+monitor_port = rfc2217://airflash.local:3335
 upload_speed = 921600
 monitor_speed = 115200
-
-extra_scripts = post:scripts/airflash_pio.py
-
-custom_airflash_host = airflash.local
-custom_airflash_bin = airflash
 ```
 
-`scripts/airflash_pio.py` 用 pre/post action 补上复位（`socket://` 传不了 DTR/RTS）：
+完整示例见 `examples/platformio/platformio.ini`。注意：
 
-```python
-import subprocess
-
-Import("env")  # noqa: F821
-
-AIRFLASH = env.GetProjectOption("custom_airflash_bin", "airflash")
-HOST = env.GetProjectOption("custom_airflash_host", "airflash.local")
-
-
-def _run(*args):
-    cmd = [AIRFLASH, "--host", HOST] + list(args)
-    result = subprocess.run(cmd, capture_output=True, text=True)
-    out = (result.stdout + result.stderr).strip()
-    if out:
-        print("[airflash] " + out.replace("\n", " | "))
-    return result.returncode == 0
-
-
-def before_upload(source, target, env):
-    if not _run("boot"):
-        raise RuntimeError("airflash: failed to put target into download mode")
-
-
-def after_upload(source, target, env):
-    _run("reset")
-
-
-env.AddPreAction("upload", before_upload)
-env.AddPostAction("upload", after_upload)
-```
-
-完整示例见 `examples/platformio/`。注意：
-
-- **必须带 `socket://` 前缀**。只写 IP 或 `xxx.local` 时 PlatformIO 会把它识别成
-  espota（OTA）上传地址。
-- PlatformIO 会给 esptool 传 `--before default-reset --after hard-reset`，在
-  `socket://` 上这些 DTR/RTS 动作都是空操作，真正起作用的是上面两个 hook。
-- 上传失败时 post action 不执行，目标会停在下载模式；手动
-  `airflash --host airflash.local reset` 即可。
+- **必须带 `rfc2217://` 前缀和端口号**。只写 IP 或 `xxx.local` 时 PlatformIO 会把它
+  识别成 espota（OTA）上传地址；写成 `socket://…:3333` 则没有 DTR/RTS，烧录前目标
+  必须已经在下载模式。
+- PlatformIO 传给 esptool 的 `--before default-reset --after hard-reset` 在 RFC2217
+  下会变成 `SET_CONTROL` 写 DTR/RTS，Bridge 映射到目标 EN/IO0，自动复位并进下载模式。
+- 上传 / monitor 期间不要同时用 `airflash monitor` 或 `link` 连 3333：它们共用同一个
+  数据通道，新连接会把旧的踢掉。

@@ -37,6 +37,7 @@
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_rom_sys.h"
+#include "esp_timer.h"
 #include "esp_wifi.h"
 #include "nvs_flash.h"
 
@@ -61,6 +62,7 @@
 
 #define DATA_PORT           ((uint16_t)CONFIG_AIRFLASH_TCP_PORT)
 #define CTRL_PORT           ((uint16_t)CONFIG_AIRFLASH_CTRL_PORT)
+#define RFC2217_PORT        ((uint16_t)CONFIG_AIRFLASH_RFC2217_PORT)
 
 #define UART_BAUD_DEFAULT   CONFIG_AIRFLASH_UART_BAUD
 #define UART_RX_BUF_SIZE    CONFIG_AIRFLASH_UART_RX_BUFFER
@@ -75,8 +77,12 @@
 
 static SemaphoreHandle_t s_client_lock;     /* 保护 s_client_fd */
 static int               s_client_fd = -1;  /* 当前数据连接, -1 表示没有 */
+static bool              s_client_rfc2217 = false; /* 当前会话是 RFC2217 (数据里的 0xFF 要双写) */
 static volatile bool     s_flash_mode = false;
 static int               s_uart_baud = UART_BAUD_DEFAULT;
+static bool              s_rfc_dtr = true;  /* RFC2217 客户端报告的 DTR 逻辑状态 */
+static bool              s_rfc_rts = true;
+static esp_timer_handle_t s_rfc_idle_timer; /* 延后应用 (DTR=1,RTS=1) 的过渡态 */
 
 static EventGroupHandle_t s_wifi_events;
 #define WIFI_CONNECTED_BIT BIT0
@@ -86,6 +92,44 @@ static char s_ip[16] = "0.0.0.0";
 /* UART <-> TCP 透传                                                   */
 /* ------------------------------------------------------------------ */
 
+static bool sock_send_all(int fd, const uint8_t *buf, size_t len)
+{
+    size_t off = 0;
+    while (off < len) {
+        int n = send(fd, buf + off, len - off, 0);
+        if (n > 0) {
+            off += (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+/* RFC2217 数据流里 0xFF 是 Telnet IAC, 必须双写 */
+static bool sock_send_escaped(int fd, const uint8_t *buf, size_t len)
+{
+    uint8_t tmp[256];
+    size_t o = 0;
+
+    for (size_t i = 0; i < len; i++) {
+        if (o + 2 > sizeof(tmp)) {
+            if (!sock_send_all(fd, tmp, o)) {
+                return false;
+            }
+            o = 0;
+        }
+        tmp[o++] = buf[i];
+        if (buf[i] == 0xFF) {
+            tmp[o++] = 0xFF;
+        }
+    }
+    return (o == 0) ? true : sock_send_all(fd, tmp, o);
+}
+
 /* 把 len 字节完整写到当前数据连接。返回 false 表示没有客户端或发送失败。 */
 static bool client_write_all(const uint8_t *buf, size_t len)
 {
@@ -94,24 +138,15 @@ static bool client_write_all(const uint8_t *buf, size_t len)
     xSemaphoreTake(s_client_lock, portMAX_DELAY);
     int fd = s_client_fd;
     if (fd >= 0) {
-        ok = true;
-        size_t off = 0;
-        while (off < len) {
-            int n = send(fd, buf + off, len - off, 0);
-            if (n > 0) {
-                off += (size_t)n;
-                continue;
-            }
-            if (n < 0 && errno == EINTR) {
-                continue;
-            }
+        ok = s_client_rfc2217 ? sock_send_escaped(fd, buf, len)
+                              : sock_send_all(fd, buf, len);
+        if (!ok) {
             /* 客户端长时间不读 (SO_SNDTIMEO) 或连接已断: 摘掉它。
              * 这里只 shutdown, 由持有该 fd 的任务负责 close, 避免 fd 复用竞争。 */
-            ESP_LOGW(TAG, "tcp send failed (errno=%d), dropping data client", errno);
+            ESP_LOGW(TAG, "tcp send failed (errno=%d), dropping client", errno);
             shutdown(fd, SHUT_RDWR);
             s_client_fd = -1;
-            ok = false;
-            break;
+            s_client_rfc2217 = false;
         }
     }
     xSemaphoreGive(s_client_lock);
@@ -304,6 +339,7 @@ static void data_client_task(void *arg)
     xSemaphoreTake(s_client_lock, portMAX_DELAY);
     if (s_client_fd == fd) {
         s_client_fd = -1;
+        s_client_rfc2217 = false;
     }
     xSemaphoreGive(s_client_lock);
     close(fd);
@@ -387,6 +423,7 @@ static void data_server_task(void *arg)
             shutdown(s_client_fd, SHUT_RDWR);
         }
         s_client_fd = fd;
+        s_client_rfc2217 = false;
         xSemaphoreGive(s_client_lock);
 
         ESP_LOGI(TAG, "data client from %s", inet_ntoa(peer.sin_addr));
@@ -397,6 +434,7 @@ static void data_server_task(void *arg)
             xSemaphoreTake(s_client_lock, portMAX_DELAY);
             if (s_client_fd == fd) {
                 s_client_fd = -1;
+                s_client_rfc2217 = false;
             }
             xSemaphoreGive(s_client_lock);
             close(fd);
@@ -476,6 +514,420 @@ static void target_reset(void)
 
     s_flash_mode = false;
     vTaskDelay(pdMS_TO_TICKS(50));
+}
+
+/* ------------------------------------------------------------------ */
+/* RFC2217 服务端 (端口 3335)                                          */
+/*                                                                    */
+/* 让 esptool / pyserial 直接用 -p rfc2217://IP:3335, 并且默认的        */
+/* --before default-reset / --after hard-reset 开箱可用:               */
+/*   DTR/RTS (Telnet SET_CONTROL) -> EN/IO0                           */
+/*   SET_BAUDRATE -> 直接切 UART 波特率                                */
+/* ------------------------------------------------------------------ */
+
+#define RFC2217_OPT_COM_PORT    0x2C
+
+/* 与官方 usb_wireless_bridge 示例相同的 DTR/RTS -> EN/BOOT 映射:
+ *   dtr=0, rts=1 -> EN 拉低(复位), IO0 高
+ *   dtr=1, rts=0 -> EN 释放, IO0 拉低(下载模式)
+ *   其它组合      -> 两条线都释放
+ * (esptool 里 PIN_HIGH=False / PIN_LOW=True, 所以 DTR/RTS 的布尔值即“是否拉低”) */
+static void target_apply_lines(bool dtr, bool rts)
+{
+    bool en = true;
+    bool boot = true;
+
+    if (!dtr && rts) {
+        en = false;
+    } else if (dtr && !rts) {
+        boot = false;
+    }
+    gpio_set_level(PIN_TARGET_EN, en ? 1 : 0);
+    gpio_set_level(PIN_TARGET_BOOT, boot ? 1 : 0);
+}
+
+/* (DTR=1, RTS=1) 是 esptool classic reset 依次写 DTR/RTS 时的中间态:
+ * 它会瞬间释放复位而 IO0 还没来得及拉低, 直接生效就会错过下载模式。
+ * 这里延迟再应用, 期间若收到新的 SET_CONTROL 就取消 (同官方示例的做法)。 */
+static void rfc2217_idle_timer_cb(void *arg)
+{
+    gpio_set_level(PIN_TARGET_EN, 1);
+    gpio_set_level(PIN_TARGET_BOOT, 1);
+}
+
+static void rfc2217_apply_lines(void)
+{
+    if (s_rfc_dtr && s_rfc_rts) {
+        /* pyserial 的 RFC2217 客户端每发一条 SET_CONTROL 都要等应答, 轮询间隔
+         * 50 ms, 所以 DTR_ON 和 RTS_OFF 之间可能有 50 ms + WiFi RTT 的间隔;
+         * 160 ms 足够覆盖, 同时仍远小于工具里常见的 100~500 ms 复位保持时间。 */
+        esp_timer_stop(s_rfc_idle_timer);
+        esp_timer_start_once(s_rfc_idle_timer, 160 * 1000);
+        return;
+    }
+    esp_timer_stop(s_rfc_idle_timer);
+    target_apply_lines(s_rfc_dtr, s_rfc_rts);
+}
+
+static void rfc2217_send_subneg(int fd, uint8_t code, const uint8_t *payload, size_t len)
+{
+    uint8_t frame[16];
+    size_t n = 0;
+
+    frame[n++] = 0xFF;
+    frame[n++] = 0xFA;                  /* SB */
+    frame[n++] = RFC2217_OPT_COM_PORT;
+    frame[n++] = code;
+    for (size_t i = 0; i < len && n + 2 < sizeof(frame); i++) {
+        if (payload[i] == 0xFF) {
+            frame[n++] = 0xFF;
+        }
+        frame[n++] = payload[i];
+    }
+    frame[n++] = 0xFF;
+    frame[n++] = 0xF0;                  /* SE */
+
+    xSemaphoreTake(s_client_lock, portMAX_DELAY);
+    sock_send_all(fd, frame, n);
+    xSemaphoreGive(s_client_lock);
+}
+
+static void rfc2217_handle_subneg(int fd, const uint8_t *sb, size_t len)
+{
+    if (len < 2 || sb[0] != RFC2217_OPT_COM_PORT) {
+        return;
+    }
+
+    uint8_t sub = sb[1];
+    const uint8_t *d = sb + 2;
+    size_t dlen = len - 2;
+    uint8_t resp[8];
+    size_t rlen = 0;
+    uint8_t code = 0;
+
+    switch (sub) {
+    case 0x01:                          /* SET_BAUDRATE: 4 字节大端 */
+        if (dlen >= 4) {
+            uint32_t baud = ((uint32_t)d[0] << 24) | ((uint32_t)d[1] << 16) |
+                            ((uint32_t)d[2] << 8) | (uint32_t)d[3];
+            if (baud == 0) {
+                baud = (uint32_t)s_uart_baud;
+            } else if (baud >= 1200 && baud <= 6000000) {
+                /* 先把旧波特率下排队的数据发完再切 */
+                uart_wait_tx_done(BRIDGE_UART, pdMS_TO_TICKS(500));
+                if (uart_set_baudrate(BRIDGE_UART, baud) == ESP_OK) {
+                    s_uart_baud = (int)baud;
+                    ESP_LOGI(TAG, "rfc2217 baud -> %u", (unsigned)baud);
+                }
+            } else {
+                baud = (uint32_t)s_uart_baud;
+            }
+            uint32_t cur = (uint32_t)s_uart_baud;
+            resp[0] = (uint8_t)(cur >> 24);
+            resp[1] = (uint8_t)(cur >> 16);
+            resp[2] = (uint8_t)(cur >> 8);
+            resp[3] = (uint8_t)cur;
+            code = 0x65;                /* SERVER_SET_BAUDRATE */
+            rlen = 4;
+        }
+        break;
+
+    case 0x02:                          /* SET_DATASIZE: 只支持 8 */
+        if (dlen >= 1) {
+            resp[0] = (d[0] == 0 || d[0] == 8) ? 8 : 3;
+            code = 0x66;
+            rlen = 1;
+        }
+        break;
+
+    case 0x03:                          /* SET_PARITY: 1 = none */
+        if (dlen >= 1) {
+            resp[0] = (d[0] == 0 || d[0] == 1) ? 1 : 3;
+            code = 0x67;
+            rlen = 1;
+        }
+        break;
+
+    case 0x04:                          /* SET_STOPSIZE: 1 = 1 bit */
+        if (dlen >= 1) {
+            resp[0] = (d[0] == 0 || d[0] == 1) ? 1 : 3;
+            code = 0x68;
+            rlen = 1;
+        }
+        break;
+
+    case 0x05:                          /* SET_CONTROL */
+        if (dlen >= 1) {
+            uint8_t v = d[0];
+            bool lines_changed = true;
+
+            resp[0] = v;
+            switch (v) {
+            case 0x08: s_rfc_dtr = true;  break;    /* DTR ON */
+            case 0x09: s_rfc_dtr = false; break;    /* DTR OFF */
+            case 0x0B: s_rfc_rts = true;  break;    /* RTS ON */
+            case 0x0C: s_rfc_rts = false; break;    /* RTS OFF */
+            case 0x07:                              /* REQ DTR */
+                resp[0] = s_rfc_dtr ? 0x08 : 0x09;
+                lines_changed = false;
+                break;
+            case 0x0A:                              /* REQ RTS */
+                resp[0] = s_rfc_rts ? 0x0B : 0x0C;
+                lines_changed = false;
+                break;
+            default:                                /* 流控 / break: 接受但不做事 */
+                lines_changed = false;
+                break;
+            }
+            if (lines_changed) {
+                rfc2217_apply_lines();
+            }
+            code = 0x69;                /* SERVER_SET_CONTROL */
+            rlen = 1;
+        }
+        break;
+
+    case 0x06:                          /* NOTIFY_LINESTATE */
+        resp[0] = 0;
+        code = 0x6A;
+        rlen = 1;
+        break;
+
+    case 0x07:                          /* NOTIFY_MODEMSTATE: DSR | CTS */
+        resp[0] = 0x30;
+        code = 0x6B;
+        rlen = 1;
+        break;
+
+    case 0x08:                          /* FLOWCONTROL_SUSPEND */
+    case 0x09:                          /* FLOWCONTROL_RESUME */
+        break;
+
+    case 0x0A:                          /* SET_LINESTATE_MASK */
+    case 0x0B:                          /* SET_MODEMSTATE_MASK */
+        if (dlen >= 1) {
+            resp[0] = d[0];
+            code = (sub == 0x0A) ? 0x6E : 0x6F;
+            rlen = 1;
+        }
+        break;
+
+    case 0x0C:                          /* PURGE_DATA */
+        if (dlen >= 1) {
+            uint8_t v = d[0];
+            if (v == 1 || v == 3) {
+                uart_flush_input(BRIDGE_UART);
+            }
+            if (v == 2 || v == 3) {
+                uart_wait_tx_done(BRIDGE_UART, pdMS_TO_TICKS(100));
+            }
+            resp[0] = v;
+            code = 0x70;
+            rlen = 1;
+        }
+        break;
+
+    default:
+        break;
+    }
+
+    if (code != 0) {
+        rfc2217_send_subneg(fd, code, resp, rlen);
+    }
+}
+
+static void rfc_flush_data(uint8_t *buf, size_t *len)
+{
+    if (*len > 0) {
+        uart_write_bytes(BRIDGE_UART, buf, *len);
+        *len = 0;
+    }
+}
+
+/* RFC2217 会话: Telnet 状态机 + 数据透传
+ *   数据字节 -> UART
+ *   IAC 序列 -> 协商 / 子协商 (不写进 UART)
+ *   UART -> 客户端 的路径由 uart_to_tcp_task 统一处理 (按 s_client_rfc2217 转义) */
+static void rfc2217_client_task(void *arg)
+{
+    int fd = (int)(intptr_t)arg;
+    uint8_t in[512];
+    uint8_t data_buf[1024];
+    size_t data_len = 0;
+    uint8_t sb[64];
+    size_t sb_len = 0;
+    uint8_t cmd = 0;
+    enum { TS_DATA, TS_IAC, TS_OPT, TS_SB, TS_SB_IAC } st = TS_DATA;
+
+    /* 新会话默认两条控制线都释放 */
+    s_rfc_dtr = true;
+    s_rfc_rts = true;
+
+    for (;;) {
+        int n = recv(fd, in, sizeof(in), 0);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            if (n == 0) {
+                ESP_LOGI(TAG, "rfc2217 client closed");
+            } else {
+                ESP_LOGW(TAG, "rfc2217 recv error (errno=%d)", errno);
+            }
+            break;
+        }
+
+        for (int i = 0; i < n; i++) {
+            uint8_t b = in[i];
+
+            if (st == TS_DATA) {
+                if (b == 0xFF) {
+                    rfc_flush_data(data_buf, &data_len);
+                    st = TS_IAC;
+                } else {
+                    data_buf[data_len++] = b;
+                    if (data_len == sizeof(data_buf)) {
+                        rfc_flush_data(data_buf, &data_len);
+                    }
+                }
+                continue;
+            }
+
+            if (st == TS_IAC) {
+                if (b == 0xFF) {                        /* 转义的数据 0xFF */
+                    data_buf[data_len++] = 0xFF;
+                    if (data_len == sizeof(data_buf)) {
+                        rfc_flush_data(data_buf, &data_len);
+                    }
+                    st = TS_DATA;
+                } else if (b == 0xFA) {                 /* SB */
+                    sb_len = 0;
+                    st = TS_SB;
+                } else if (b >= 0xFB && b <= 0xFE) {    /* WILL/WONT/DO/DONT */
+                    cmd = b;
+                    st = TS_OPT;
+                } else {                                /* SE / NOP 等 */
+                    st = TS_DATA;
+                }
+                continue;
+            }
+
+            if (st == TS_OPT) {
+                uint8_t reply[3] = { 0xFF, 0, b };
+                if (cmd == 0xFD) {                      /* DO: 客户端要我们启用 */
+                    reply[1] = (b == RFC2217_OPT_COM_PORT || b == 0x00) ? 0xFB : 0xFC;
+                } else if (cmd == 0xFB) {               /* WILL: 客户端自己启用 */
+                    reply[1] = (b == RFC2217_OPT_COM_PORT || b == 0x00) ? 0xFD : 0xFE;
+                }
+                if (reply[1] != 0) {
+                    xSemaphoreTake(s_client_lock, portMAX_DELAY);
+                    sock_send_all(fd, reply, 3);
+                    xSemaphoreGive(s_client_lock);
+                }
+                st = TS_DATA;
+                continue;
+            }
+
+            if (st == TS_SB) {
+                if (b == 0xFF) {
+                    st = TS_SB_IAC;
+                } else if (sb_len < sizeof(sb)) {
+                    sb[sb_len++] = b;
+                }
+                continue;
+            }
+
+            /* TS_SB_IAC */
+            if (b == 0xF0) {                            /* IAC SE: 子协商结束 */
+                rfc_flush_data(data_buf, &data_len);
+                rfc2217_handle_subneg(fd, sb, sb_len);
+                sb_len = 0;
+                st = TS_DATA;
+            } else if (b == 0xFF) {
+                if (sb_len < sizeof(sb)) {
+                    sb[sb_len++] = 0xFF;
+                }
+                st = TS_SB;
+            } else {
+                st = TS_SB;
+            }
+        }
+        rfc_flush_data(data_buf, &data_len);
+    }
+
+    rfc_flush_data(data_buf, &data_len);
+
+    /* 会话结束: 释放控制线, 波特率恢复默认 */
+    esp_timer_stop(s_rfc_idle_timer);
+    s_rfc_dtr = true;
+    s_rfc_rts = true;
+    target_apply_lines(true, true);
+    uart_baud_restore();
+
+    xSemaphoreTake(s_client_lock, portMAX_DELAY);
+    if (s_client_fd == fd) {
+        s_client_fd = -1;
+        s_client_rfc2217 = false;
+    }
+    xSemaphoreGive(s_client_lock);
+    close(fd);
+
+    vTaskDelete(NULL);
+}
+
+static void rfc2217_server_task(void *arg)
+{
+    int listen_fd = create_listen_socket(RFC2217_PORT);
+    ESP_LOGI(TAG, "rfc2217 port %u listening", (unsigned)RFC2217_PORT);
+
+    for (;;) {
+        struct sockaddr_in peer;
+        socklen_t peer_len = sizeof(peer);
+
+        int fd = accept(listen_fd, (struct sockaddr *)&peer, &peer_len);
+        if (fd < 0) {
+            if (errno != EINTR) {
+                ESP_LOGW(TAG, "rfc2217 accept failed, errno=%d", errno);
+                vTaskDelay(pdMS_TO_TICKS(100));
+            }
+            continue;
+        }
+
+        tune_socket(fd, 1000);
+
+        xSemaphoreTake(s_client_lock, portMAX_DELAY);
+        if (s_client_fd >= 0) {
+            ESP_LOGW(TAG, "new rfc2217 client replaces the previous connection");
+            shutdown(s_client_fd, SHUT_RDWR);
+        }
+        s_client_fd = fd;
+        s_client_rfc2217 = true;
+        xSemaphoreGive(s_client_lock);
+
+        ESP_LOGI(TAG, "rfc2217 client from %s", inet_ntoa(peer.sin_addr));
+
+        if (xTaskCreate(rfc2217_client_task, "rfc2217_cli", 5120,
+                        (void *)(intptr_t)fd, 8, NULL) != pdPASS) {
+            ESP_LOGE(TAG, "failed to create rfc2217 client task");
+            xSemaphoreTake(s_client_lock, portMAX_DELAY);
+            if (s_client_fd == fd) {
+                s_client_fd = -1;
+                s_client_rfc2217 = false;
+            }
+            xSemaphoreGive(s_client_lock);
+            close(fd);
+        }
+    }
+}
+
+static void rfc2217_init(void)
+{
+    const esp_timer_create_args_t args = {
+        .callback = rfc2217_idle_timer_cb,
+        .arg = NULL,
+        .name = "rfc_idle",
+    };
+    ESP_ERROR_CHECK(esp_timer_create(&args, &s_rfc_idle_timer));
 }
 
 /* ------------------------------------------------------------------ */
@@ -717,11 +1169,13 @@ void app_main(void)
     configASSERT(s_client_lock != NULL);
 
     target_ctrl_init();
+    rfc2217_init();
     uart_bridge_init();
     wifi_start();
 
     xTaskCreate(uart_to_tcp_task, "uart_tcp", 4096, NULL, 10, NULL);
     xTaskCreate(data_server_task, "data_srv", 4096, NULL, 6, NULL);
+    xTaskCreate(rfc2217_server_task, "rfc2217_srv", 4096, NULL, 6, NULL);
     xTaskCreate(ctrl_server_task, "ctrl_srv", 4096, NULL, 5, NULL);
 
     xEventGroupWaitBits(s_wifi_events, WIFI_CONNECTED_BIT,
@@ -732,6 +1186,7 @@ void app_main(void)
     mdns_start_once();
 #endif
 
-    ESP_LOGI(TAG, "ready: data=%s:%u ctrl=%s:%u",
-             s_ip, (unsigned)DATA_PORT, s_ip, (unsigned)CTRL_PORT);
+    ESP_LOGI(TAG, "ready: data=%s:%u ctrl=%s:%u rfc2217=%s:%u",
+             s_ip, (unsigned)DATA_PORT, s_ip, (unsigned)CTRL_PORT,
+             s_ip, (unsigned)RFC2217_PORT);
 }

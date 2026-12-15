@@ -16,6 +16,10 @@ menu "AirFlash Configuration"
         int "TCP control port (line commands)"
         default 3334
 
+    config AIRFLASH_RFC2217_PORT
+        int "TCP RFC2217 port (esptool reset support)"
+        default 3335
+
     config AIRFLASH_UART_BAUD
         int "UART baud rate to the target"
         default 115200
